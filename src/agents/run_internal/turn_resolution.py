@@ -706,6 +706,7 @@ async def execute_handoffs(
         handoff_input_data: HandoffInputData | None = None
         session_step_items: list[RunItem] | None = None
         nested_history_owned_items: list[NestedHistoryOwnedItem] | None = None
+        pre_filter_new_step_items = list(new_step_items)
         if input_filter is not None or should_nest_history:
             handoff_input_data = HandoffInputData(
                 input_history=tuple(original_input)
@@ -792,6 +793,26 @@ async def execute_handoffs(
             or (session_step_items is not None and handoff_output in session_step_items)
         ):
             _register_tool_call_items(context_wrapper, [handoff_output])
+
+        if input_filter is not None or should_nest_history:
+            retained_output_identities = {
+                identity
+                for raw_item in (
+                    *(item.raw_item for item in pre_step_items),
+                    *(item.raw_item for item in new_step_items),
+                    *(item.raw_item for item in (session_step_items or ())),
+                    *(original_input if isinstance(original_input, list) else ()),
+                )
+                if (identity := tool_output_identity(raw_item)) is not None
+            }
+            dropped_output_identities = {
+                identity
+                for item in pre_filter_new_step_items
+                if (identity := tool_output_identity(item.raw_item)) is not None
+                and identity not in retained_output_identities
+            }
+            if dropped_output_identities:
+                context_wrapper._clear_tool_call_completions(dropped_output_identities)
 
     return SingleStepResult(
         original_input=original_input,
@@ -3011,7 +3032,8 @@ async def resolve_interrupted_turn(
 
     def _commit_missing_state(result: SingleStepResult) -> SingleStepResult:
         result.has_recovered_tool_outputs = bool(recovered_outputs)
-        _checkpoint_new_items()
+        if not isinstance(result.next_step, NextStepHandoff):
+            _checkpoint_new_items()
         if missing_function_call_ids:
             processed_response.functions = [
                 run

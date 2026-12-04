@@ -2463,3 +2463,128 @@ def test_second_pass_nesting_keeps_empty_turns_provider_valid() -> None:
     messages = Converter.items_to_messages(cast(Any, transcript))
     assert [message["role"] for message in messages] == ["user", "assistant", "user"]
     assert messages[1].get("content") == ""
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
+@pytest.mark.asyncio
+async def test_run_state_restores_after_handoff_filter_drops_same_turn_tool_output(
+    streamed: bool,
+) -> None:
+    """Filtered same-turn tool outputs must not break RunState.from_json on later approval pause."""
+
+    @function_tool
+    def lookup_order(order_id: str) -> str:
+        return f"order {order_id}: shipped"
+
+    @function_tool(needs_approval=True)
+    def issue_refund(order_id: str) -> str:
+        return f"refunded {order_id}"
+
+    refunds = Agent(name="Refunds", tools=[issue_refund])
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("lookup_order", '{"order_id": "A1"}', call_id="call_1"),
+                get_handoff_tool_call(refunds, call_id="call_2"),
+            ],
+            [get_function_tool_call("issue_refund", '{"order_id": "A1"}', call_id="call_3")],
+            [get_text_message("Refund issued.")],
+        ]
+    )
+    refunds.model = model
+    triage = Agent(
+        name="Triage",
+        model=model,
+        tools=[lookup_order],
+        handoffs=[handoff(refunds, input_filter=remove_all_tools)],
+    )
+    config = RunConfig(tracing_disabled=True)
+
+    if streamed:
+        streamed_result = Runner.run_streamed(triage, "Refund order A1", run_config=config)
+        async for _ in streamed_result.stream_events():
+            pass
+        result_state = streamed_result.to_state()
+    else:
+        run_result = await Runner.run(triage, "Refund order A1", run_config=config)
+        result_state = run_result.to_state()
+
+    state = await RunState.from_json(triage, json.loads(json.dumps(result_state.to_json())))
+    assert state._context is not None
+    assert state._context._tool_invocations["call_1"].executed is True
+    assert state._context._tool_invocations["call_1"].completed is False
+
+    for interruption in state.get_interruptions():
+        state.approve(interruption)
+
+    if streamed:
+        resumed_streamed = Runner.run_streamed(triage, state, run_config=config)
+        async for _ in resumed_streamed.stream_events():
+            pass
+        final_output = resumed_streamed.final_output
+    else:
+        resumed_run = await Runner.run(triage, state, run_config=config)
+        final_output = resumed_run.final_output
+
+    assert final_output == "Refund issued."
+
+
+@pytest.mark.asyncio
+async def test_run_state_restores_after_resumed_interruption_and_filtered_handoff() -> None:
+    """Resuming an interrupted sibling alongside a filtered handoff must keep RunState valid."""
+
+    @function_tool(needs_approval=True)
+    def check_auth(user: str) -> str:
+        return f"authed {user}"
+
+    @function_tool
+    def lookup_order(order_id: str) -> str:
+        return f"order {order_id}: shipped"
+
+    @function_tool(needs_approval=True)
+    def issue_refund(order_id: str) -> str:
+        return f"refunded {order_id}"
+
+    refunds = Agent(name="Refunds", tools=[issue_refund])
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("check_auth", '{"user": "u1"}', call_id="call_0"),
+                get_function_tool_call("lookup_order", '{"order_id": "A1"}', call_id="call_1"),
+                get_handoff_tool_call(refunds, call_id="call_2"),
+            ],
+            [get_function_tool_call("issue_refund", '{"order_id": "A1"}', call_id="call_3")],
+            [get_text_message("All done.")],
+        ]
+    )
+    refunds.model = model
+    triage = Agent(
+        name="Triage",
+        model=model,
+        tools=[check_auth, lookup_order],
+        handoffs=[handoff(refunds, input_filter=remove_all_tools)],
+    )
+    config = RunConfig(tracing_disabled=True)
+
+    paused_1 = await Runner.run(triage, "Refund order A1", run_config=config)
+    state_1 = await RunState.from_json(
+        triage, json.loads(json.dumps(paused_1.to_state().to_json()))
+    )
+    for interruption in state_1.get_interruptions():
+        state_1.approve(interruption)
+
+    paused_2 = await Runner.run(triage, state_1, run_config=config)
+    state_2 = await RunState.from_json(
+        triage, json.loads(json.dumps(paused_2.to_state().to_json()))
+    )
+    assert state_2._context is not None
+    assert state_2._context._tool_invocations["call_0"].executed is True
+    assert state_2._context._tool_invocations["call_0"].completed is False
+    assert state_2._context._tool_invocations["call_2"].executed is True
+    assert state_2._context._tool_invocations["call_2"].completed is False
+
+    for interruption in state_2.get_interruptions():
+        state_2.approve(interruption)
+
+    resumed = await Runner.run(triage, state_2, run_config=config)
+    assert resumed.final_output == "All done."

@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Generic
 from uuid import uuid4
@@ -772,6 +772,16 @@ class RunContextWrapper(Generic[TContext]):
             return
         record.executed = True
         record.completed = True
+
+    def _clear_tool_call_completions(
+        self,
+        output_identities: Collection[tuple[str, str]],
+    ) -> None:
+        """Clear completion marks for tool outputs removed before persistence."""
+        for invocation_type, call_id in output_identities:
+            record = self._tool_invocations.get(call_id)
+            if record is not None and record.invocation_type == invocation_type:
+                record.completed = False
 
     def _mark_tool_invocation_executed(
         self,
